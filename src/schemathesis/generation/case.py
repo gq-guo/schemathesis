@@ -413,9 +413,24 @@ class Case:
             import requests
 
             request = getattr(exc, "request", None)
+            prepared_request: requests.PreparedRequest | None = None
             if isinstance(request, requests.PreparedRequest):
-                dispatch("after_network_error", hook_context, self, request)
-                self.operation.schema.hooks.dispatch("after_network_error", hook_context, self, request)
+                prepared_request = request
+            else:
+                import httpx
+
+                if isinstance(request, httpx.Request):
+                    prepared_request = requests.Request(
+                        method=request.method,
+                        url=str(request.url),
+                        headers=dict(request.headers),
+                        params=dict(request.url.params),
+                        data=request.content,
+                    ).prepare()
+
+            if prepared_request is not None:
+                dispatch("after_network_error", hook_context, self, prepared_request)
+                self.operation.schema.hooks.dispatch("after_network_error", hook_context, self, prepared_request)
             raise
         dispatch("after_call", hook_context, self, response)
         self.operation.schema.hooks.dispatch("after_call", hook_context, self, response)

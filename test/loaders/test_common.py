@@ -45,12 +45,12 @@ def test_base_url_override(request, loader, url_fixture, base_url):
 @pytest.mark.parametrize(
     ("target", "loader"),
     [
-        ("requests.get", schemathesis.openapi.from_url),
-        ("requests.post", schemathesis.graphql.from_url),
+        ("httpx.get", schemathesis.openapi.from_url),
+        ("httpx.post", schemathesis.graphql.from_url),
     ],
 )
 def test_uri_loader_custom_kwargs(mocker, target, loader):
-    # All custom kwargs are passed to `requests` as is
+    # All custom kwargs are passed to `httpx` as is
     mocked = mocker.patch(target)
     with suppress(Exception):
         loader("http://127.0.0.1:8000", verify=False, headers={"X-Test": "foo"})

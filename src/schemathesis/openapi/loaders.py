@@ -3,6 +3,7 @@ from __future__ import annotations
 import enum
 import json
 import re
+from functools import partial
 from collections.abc import Mapping
 from os import PathLike
 from pathlib import Path
@@ -12,9 +13,10 @@ from schemathesis.config import SchemathesisConfig
 from schemathesis.core import media_types
 from schemathesis.core.deserialization import deserialize_yaml
 from schemathesis.core.errors import LoaderError, LoaderErrorKind
-from schemathesis.core.loaders import load_from_url, prepare_request_kwargs, raise_for_status, require_relative_url
+from schemathesis.core.loaders import load_from_url, prepare_request_kwargs, require_relative_url
 from schemathesis.hooks import HookContext, dispatch
-from schemathesis.python import asgi, wsgi
+from schemathesis.transport.asgi import request_asgi
+from schemathesis.transport.wsgi import request_wsgi
 
 if TYPE_CHECKING:
     from schemathesis.specs.openapi.schemas import OpenApiSchema
@@ -40,8 +42,7 @@ def from_asgi(path: str, app: Any, *, config: SchemathesisConfig | None = None, 
 
     """
     require_relative_url(path)
-    client = asgi.get_client(app)
-    response = load_from_url(client.get, url=path, **kwargs)
+    response = load_from_url(partial(request_asgi, app, "GET"), url=path, **kwargs)
     content_type = detect_content_type(headers=response.headers, path=path)
     schema = load_content(response.text, content_type)
     loaded = from_dict(schema=schema, config=config)
@@ -71,9 +72,7 @@ def from_wsgi(path: str, app: Any, *, config: SchemathesisConfig | None = None, 
     """
     require_relative_url(path)
     prepare_request_kwargs(kwargs)
-    client = wsgi.get_client(app)
-    response = client.get(path=path, **kwargs)
-    raise_for_status(response)
+    response = load_from_url(partial(request_wsgi, app, "GET"), url=path, **kwargs)
     content_type = detect_content_type(headers=response.headers, path=path)
     schema = load_content(response.text, content_type)
     loaded = from_dict(schema=schema, config=config)
@@ -91,7 +90,7 @@ def from_url(
         url: Full URL to the OpenAPI schema
         config: Custom configuration. If `None`, uses auto-discovered config
         wait_for_schema: Maximum time in seconds to wait for schema availability
-        **kwargs: Additional parameters passed to `requests.get()` (headers, timeout, auth, etc.)
+    **kwargs: Additional parameters passed to `httpx.get()` (headers, timeout, auth, etc.)
 
     Example:
         ```python
@@ -110,14 +109,14 @@ def from_url(
         ```
 
     """
-    import requests
+    import httpx
 
     if wait_for_schema is None:
         if config is None:
             config = SchemathesisConfig.discover()
         wait_for_schema = config.wait_for_schema
 
-    response = load_from_url(requests.get, url=url, wait_for_schema=wait_for_schema, **kwargs)
+    response = load_from_url(httpx.get, url=url, wait_for_schema=wait_for_schema, **kwargs)
     content_type = detect_content_type(headers=response.headers, path=url)
     schema = load_content(response.text, content_type)
     loaded = from_dict(schema=schema, config=config)
