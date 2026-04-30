@@ -1,18 +1,15 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Generator
-from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from schemathesis.core import NotSet
 from schemathesis.core.parameters import RAW_QUERY_STRING_KEY, RawQueryString
 from schemathesis.core.rate_limit import ratelimit
 from schemathesis.core.transforms import merge_at
-from schemathesis.core.transport import Response
+from schemathesis.core.transport import DEFAULT_RESPONSE_TIMEOUT, Response
 from schemathesis.generation.case import Case
 from schemathesis.generation.overrides import Override
-from schemathesis.python import wsgi
 from schemathesis.transport import BaseTransport, SerializationContext
 from schemathesis.transport.prepare import (
     get_exclude_headers,
@@ -21,14 +18,34 @@ from schemathesis.transport.prepare import (
     prepare_headers,
     prepare_path,
 )
-from schemathesis.transport.requests import REQUESTS_TRANSPORT, _merge_query_components
+from schemathesis.transport.requests import _merge_query_components
 from schemathesis.transport.serialization import serialize_binary, serialize_json, serialize_xml, serialize_yaml
 
 if TYPE_CHECKING:
-    import werkzeug
+    import httpx
 
 
-class WSGITransport(BaseTransport["werkzeug.Client"]):
+def request_wsgi(app: Any, method: str, path: str, **kwargs: Any):
+    import httpx
+
+    timeout = kwargs.pop("timeout", DEFAULT_RESPONSE_TIMEOUT)
+    follow_redirects = kwargs.pop("follow_redirects", False)
+    base_url = kwargs.pop("base_url", "http://localhost")
+    verify = kwargs.pop("verify", False)
+    if verify is None:
+        verify = True
+
+    with httpx.Client(
+        transport=httpx.WSGITransport(app=app),
+        base_url=base_url,
+        follow_redirects=follow_redirects,
+        timeout=timeout,
+        verify=verify,
+    ) as client:
+        return client.request(method, path, **kwargs)
+
+
+class WSGITransport(BaseTransport["httpx.Client"]):
     def serialize_case(self, case: Case, **kwargs: Any) -> dict[str, Any]:
         headers = kwargs.get("headers")
         params_override = kwargs.get("params")
@@ -61,7 +78,7 @@ class WSGITransport(BaseTransport["werkzeug.Client"]):
         data = {
             "method": case.method,
             "path": case.operation.schema.get_full_path(prepare_path(case.path, case.path_parameters)),
-            # Convert to regular dict for Werkzeug compatibility
+            # Convert to regular dict for compatibility
             "headers": dict(final_headers),
             "query_string": query_string,
             **extra,
@@ -79,15 +96,16 @@ class WSGITransport(BaseTransport["werkzeug.Client"]):
         self,
         case: Case,
         *,
-        session: werkzeug.Client | None = None,
+        session: httpx.Client | None = None,
         **kwargs: Any,
     ) -> Response:
-        import requests
+        import httpx
 
         headers = kwargs.pop("headers", None)
         params = kwargs.pop("params", None)
         cookies = kwargs.pop("cookies", None)
         application = kwargs.pop("app")
+        base_url = kwargs.pop("base_url", normalize_base_url(case.operation.base_url))
 
         data = self.serialize_case(case, headers=headers, params=params)
         data.update({key: value for key, value in kwargs.items() if key not in data})
@@ -96,54 +114,82 @@ class WSGITransport(BaseTransport["werkzeug.Client"]):
         for name in excluded_headers:
             data["headers"].pop(name, None)
 
-        client = session or wsgi.get_client(application)
-        cookies = {**(case.cookies or {}), **(cookies or {})}
+        merged_cookies = {**(case.cookies or {}), **(cookies or {})}
+        if merged_cookies:
+            data["cookies"] = merged_cookies
 
         config = case.operation.schema.config
+        max_redirects = config.max_redirects_for(operation=case.operation)
+        timeout = config.request_timeout_for(operation=case.operation)
+        if max_redirects is not None:
+            data.setdefault("follow_redirects", max_redirects > 0)
+        else:
+            data.setdefault("follow_redirects", False)
+        if timeout is not None:
+            data.setdefault("timeout", timeout)
+
+        method = data.pop("method")
+        path = data.pop("path")
+        query_string = data.pop("query_string", None)
+        if query_string is not None:
+            data["params"] = query_string
+
+        verify = data.get("verify", False)
+        if verify is None:
+            verify = True
+        close_session = session is None
+        if session is None:
+            follow_redirects = data.pop("follow_redirects", False)
+            timeout = data.pop("timeout", DEFAULT_RESPONSE_TIMEOUT)
+            verify = data.pop("verify", verify)
+            session = request_client(
+                application,
+                base_url=base_url,
+                follow_redirects=follow_redirects,
+                timeout=timeout,
+                verify=verify,
+            )
+            close_session = True
+
         rate_limit = config.rate_limit_for(operation=case.operation)
-        with cookie_handler(client, cookies), ratelimit(rate_limit, config.base_url):
-            start = time.monotonic()
-            response = client.open(**data)
-            elapsed = time.monotonic() - start
+        try:
+            with ratelimit(rate_limit, config.base_url):
+                start = time.monotonic()
+                response = session.request(method, path, **data)
+                elapsed = time.monotonic() - start
+        finally:
+            if close_session:
+                session.close()
 
-        requests_kwargs = REQUESTS_TRANSPORT.serialize_case(
-            case,
-            base_url=normalize_base_url(case.operation.base_url),
-            headers=headers,
-            params=params,
-            cookies=cookies,
+        response_ = Response.from_httpx(response, verify=bool(verify))
+        response_.elapsed = elapsed
+        response_._override = Override(
+            query=params or {},
+            headers=headers or {},
+            cookies=cookies or {},
+            path_parameters={},
+            body={},
         )
-
-        headers = {key: response.headers.getlist(key) for key in response.headers.keys()}
-
-        return Response(
-            status_code=response.status_code,
-            headers=headers,
-            content=response.get_data(),
-            request=requests.Request(**requests_kwargs).prepare(),
-            elapsed=elapsed,
-            verify=False,
-            _override=Override(
-                query=kwargs.get("params") or {},
-                headers=kwargs.get("headers") or {},
-                cookies=kwargs.get("cookies") or {},
-                path_parameters={},
-                body={},
-            ),
-        )
+        return response_
 
 
-@contextmanager
-def cookie_handler(client: werkzeug.Client, cookies: dict[str, Any] | None) -> Generator[None, None, None]:
-    """Set cookies required for a call."""
-    if not cookies:
-        yield
-    else:
-        for key, value in cookies.items():
-            client.set_cookie(key=key, value=value, domain="localhost")
-        yield
-        for key in cookies:
-            client.delete_cookie(key=key, domain="localhost")
+def request_client(
+    app: Any,
+    *,
+    base_url: str = "http://localhost",
+    follow_redirects: bool = False,
+    timeout: float | Any = DEFAULT_RESPONSE_TIMEOUT,
+    verify: bool = True,
+) -> httpx.Client:
+    import httpx
+
+    return httpx.Client(
+        transport=httpx.WSGITransport(app=app),
+        base_url=base_url,
+        follow_redirects=follow_redirects,
+        timeout=timeout,
+        verify=verify,
+    )
 
 
 WSGI_TRANSPORT = WSGITransport()

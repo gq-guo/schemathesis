@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from functools import partial
 from functools import lru_cache
 from os import PathLike
 from pathlib import Path
@@ -9,9 +10,10 @@ from typing import IO, TYPE_CHECKING, Any, NoReturn, TypeVar, cast
 
 from schemathesis.config import SchemathesisConfig
 from schemathesis.core.errors import LoaderError, LoaderErrorKind
-from schemathesis.core.loaders import load_from_url, prepare_request_kwargs, raise_for_status, require_relative_url
+from schemathesis.core.loaders import load_from_url, prepare_request_kwargs, require_relative_url
 from schemathesis.hooks import HookContext, dispatch
-from schemathesis.python import asgi, wsgi
+from schemathesis.transport.asgi import request_asgi
+from schemathesis.transport.wsgi import request_wsgi
 
 if TYPE_CHECKING:
     from graphql import DocumentNode
@@ -40,8 +42,7 @@ def from_asgi(path: str, app: Any, *, config: SchemathesisConfig | None = None, 
     """
     require_relative_url(path)
     kwargs.setdefault("json", {"query": get_introspection_query()})
-    client = asgi.get_client(app)
-    response = load_from_url(client.post, url=path, **kwargs)
+    response = load_from_url(partial(request_asgi, app, "POST"), url=path, **kwargs)
     schema = extract_schema_from_response(response, lambda r: r.json())
     loaded = from_dict(schema=schema, config=config)
     loaded.app = app
@@ -71,10 +72,8 @@ def from_wsgi(path: str, app: Any, *, config: SchemathesisConfig | None = None, 
     require_relative_url(path)
     prepare_request_kwargs(kwargs)
     kwargs.setdefault("json", {"query": get_introspection_query()})
-    client = wsgi.get_client(app)
-    response = client.post(path=path, **kwargs)
-    raise_for_status(response)
-    schema = extract_schema_from_response(response, lambda r: r.json)
+    response = load_from_url(partial(request_wsgi, app, "POST"), url=path, **kwargs)
+    schema = extract_schema_from_response(response, lambda r: r.json())
     loaded = from_dict(schema=schema, config=config)
     loaded.app = app
     loaded.location = path
@@ -90,7 +89,7 @@ def from_url(
         url: Full URL to the GraphQL endpoint
         config: Custom configuration. If `None`, uses auto-discovered config
         wait_for_schema: Maximum time in seconds to wait for schema availability
-        **kwargs: Additional parameters passed to `requests.post()` (headers, timeout, auth, etc.).
+        **kwargs: Additional parameters passed to `httpx.post()` (headers, timeout, auth, etc.).
 
     Example:
         ```python
@@ -109,10 +108,10 @@ def from_url(
         ```
 
     """
-    import requests
+    import httpx
 
     kwargs.setdefault("json", {"query": get_introspection_query()})
-    response = load_from_url(requests.post, url=url, wait_for_schema=wait_for_schema, **kwargs)
+    response = load_from_url(httpx.post, url=url, wait_for_schema=wait_for_schema, **kwargs)
     schema = extract_schema_from_response(response, lambda r: r.json())
     loaded = from_dict(schema, config=config)
     loaded.location = url
